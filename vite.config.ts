@@ -5,6 +5,25 @@ import { defineConfig } from 'vite';
 export default defineConfig({
   base: './',
   plugins: [react()],
+  resolve: {
+    dedupe: ['react', 'react-dom', 'three'],
+  },
+  optimizeDeps: {
+    include: [
+      'react',
+      'react-dom',
+      'react-dom/client',
+      'react/jsx-runtime',
+      'react/jsx-dev-runtime',
+      'three',
+      '@react-three/fiber',
+      '@react-three/drei',
+      'firebase/app',
+      'firebase/auth',
+      'firebase/firestore',
+      'jspdf',
+    ],
+  },
   build: {
     chunkSizeWarningLimit: 1500,
   },
