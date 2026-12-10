@@ -1,156 +1,79 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { User } from 'firebase/auth';
 import { fmtDate, type Lease, type Reading } from '../lib/lease';
-import {
-  cloudSaveToAppData,
-  deleteCloudSave,
-  formatCloudTimestamp,
-  listCloudSaves,
-  saveToCloud,
-  signInWithGoogle,
-  signOutUser,
-  type CloudSaveRecord,
-} from '../lib/firebase';
-import type { AppData } from '../lib/store';
-import { IconAlert, IconCheck, IconCloud, IconDownload, IconLogOut, IconTrash, IconUpload, IconX } from './Icons';
+import { deleteCloudSave, errorMessage, formatCloudTimestamp, isCancelled, listCloudSaves, type CloudSaveRecord } from '../lib/cloud';
+import type { CloudSync } from '../lib/useCloudSync';
+import { GoogleG, IconAlert, IconCheck, IconCloud, IconDownload, IconLogOut, IconTrash, IconUpload, IconX } from './Icons';
 
 interface Props {
-  user: User | null;
+  cloud: CloudSync;
   lease: Lease | null;
   readings: Reading[];
-  activeSaveId: string | null;
-  lastSyncedTime: string | null;
   onClose: () => void;
-  onLoadSave: (data: AppData, saveId: string, label: string) => void;
-  onSaved: (saveId: string, label: string) => void;
-  onActiveSaveCleared: () => void;
 }
 
-export function CloudSyncSheet({
-  user,
-  lease,
-  readings,
-  activeSaveId,
-  lastSyncedTime,
-  onClose,
-  onLoadSave,
-  onSaved,
-  onActiveSaveCleared,
-}: Props) {
+const STATUS_TEXT: Record<string, string> = {
+  synced: 'Everything is synced',
+  pending: 'Saving your latest changes…',
+  syncing: 'Syncing…',
+  unlinked: 'This device isn’t synced to a cloud save yet',
+  offline: 'Offline. Changes will sync when you reconnect',
+  error: 'Sync paused',
+};
+
+export function CloudSyncSheet({ cloud, lease, readings, onClose }: Props) {
+  const { user } = cloud;
   const [saves, setSaves] = useState<CloudSaveRecord[]>([]);
   const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [signingIn, setSigningIn] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [newName, setNewName] = useState(lease?.vehicleName || 'My Lease');
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [newName, setNewName] = useState(lease?.vehicleName || 'My lease');
+  const [confirm, setConfirm] = useState<{ id: string; kind: 'delete' | 'load' } | null>(null);
 
-  const refreshSaves = useCallback(async (uid: string) => {
+  const refresh = useCallback(async (uid: string) => {
     setLoading(true);
     setError(null);
     try {
-      const items = await listCloudSaves(uid);
-      setSaves(items);
+      setSaves(await listCloudSaves(uid));
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not load cloud saves.');
+      setError(errorMessage(e, "Couldn't load your cloud saves."));
     } finally {
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    if (user?.uid) {
-      void refreshSaves(user.uid);
-    } else {
-      setSaves([]);
-    }
-  }, [user?.uid, refreshSaves]);
+    if (user?.uid) void refresh(user.uid);
+    else setSaves([]);
+  }, [user?.uid, refresh, cloud.activeSaveId]);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
-  const handleSignIn = async () => {
-    setSigningIn(true);
+  const run = async (fn: () => Promise<void> | void, fallback: string) => {
+    setBusy(true);
     setError(null);
     try {
-      await signInWithGoogle();
+      await fn();
     } catch (e) {
-      const msg = e instanceof Error ? e.message : 'Sign-in failed.';
-      if (!msg.includes('popup-closed-by-user')) {
-        setError(msg);
-      }
+      if (!isCancelled(e)) setError(errorMessage(e, fallback));
     } finally {
-      setSigningIn(false);
+      setBusy(false);
     }
   };
 
-  const handleSignOut = async () => {
-    setError(null);
-    try {
-      await signOutUser();
-      onActiveSaveCleared();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not sign out.');
-    }
-  };
-
-  const handleQuickSave = async (overwriteId?: string) => {
-    if (!user || !lease) return;
-    setSaving(true);
-    setError(null);
-    try {
-      const targetSave = overwriteId ? saves.find((s) => s.id === overwriteId) : undefined;
-      const label = targetSave?.saveName || newName.trim() || lease.vehicleName || 'Active Lease';
-      const id = await saveToCloud(user, lease, readings, label, overwriteId);
-      onSaved(id, label);
-      await refreshSaves(user.uid);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to save to cloud.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleLoad = (save: CloudSaveRecord) => {
-    const next = cloudSaveToAppData(save, lease);
-    if (!next.lease) {
-      setError('This cloud save is missing lease parameters.');
-      return;
-    }
-    onLoadSave(next, save.id, save.saveName || save.carMakeModel);
-    onClose();
-  };
-
-  const handleDelete = async (saveId: string) => {
-    if (!user) return;
-    setError(null);
-    try {
-      await deleteCloudSave(user.uid, saveId);
-      if (activeSaveId === saveId) {
-        onActiveSaveCleared();
-      }
-      setConfirmDeleteId(null);
-      await refreshSaves(user.uid);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to delete save.');
-    }
-  };
-
-  const activeSave = saves.find((s) => s.id === activeSaveId);
+  const hasLocal = !!lease;
 
   return (
     <div className="sheet-backdrop" onClick={onClose}>
-      <div className="sheet" role="dialog" aria-modal="true" aria-label="Cloud Sync" onClick={(e) => e.stopPropagation()}>
-        <div className="sheet-grip" />
+      <div className="sheet" role="dialog" aria-modal="true" aria-labelledby="cloud-title" onClick={(e) => e.stopPropagation()}>
+        <div className="sheet-grip" aria-hidden="true" />
         <div className="sheet-head">
-          <h2 className="cloud-title">
+          <h2 className="cloud-title" id="cloud-title">
             <IconCloud width={20} height={20} />
-            Cloud Sync
+            Cloud sync
           </h2>
           <button className="icon-btn" onClick={onClose} aria-label="Close">
             <IconX />
@@ -167,121 +90,156 @@ export function CloudSyncSheet({
         {!user ? (
           <div className="cloud-signed-out">
             <p className="fine">
-              Sign in with Google to restore your saved lease and odometer readings from Firestore and keep them synced across devices.
+              Sign in with Google to bring back your saved lease and keep it backed up and in sync on every device.
             </p>
-            <button className="btn btn-primary btn-block" onClick={handleSignIn} disabled={signingIn}>
-              <IconCloud width={18} height={18} />
-              {signingIn ? 'Signing in…' : 'Sign in with Google'}
+            <button className="btn btn-primary btn-block" onClick={() => run(cloud.signIn, "Couldn't sign in.")} disabled={busy || !cloud.authReady}>
+              <GoogleG />
+              {busy ? 'Signing in…' : 'Sign in with Google'}
             </button>
           </div>
         ) : (
           <div className="stack cloud-body">
             <div className="cloud-account">
+              {user.photoURL && <img className="cloud-avatar lg" src={user.photoURL} alt="" referrerPolicy="no-referrer" />}
               <div className="cloud-account-info">
-                <strong>{user.displayName || 'Google Account'}</strong>
+                <strong>{user.displayName || 'Google account'}</strong>
                 <span className="muted">{user.email}</span>
-                {lastSyncedTime && <span className="cloud-synced">Last synced {lastSyncedTime}</span>}
               </div>
-              <button className="btn btn-ghost btn-sm" onClick={handleSignOut} title="Sign out">
+              <button className="btn btn-ghost btn-sm" onClick={() => run(cloud.signOut, "Couldn't sign out.")}>
                 <IconLogOut width={16} height={16} />
                 Sign out
               </button>
             </div>
 
-            {lease && (
-              <div className="cloud-save-box">
-                {activeSave ? (
-                  <button
-                    className="btn btn-primary btn-block"
-                    style={{ marginTop: 0 }}
-                    onClick={() => handleQuickSave(activeSave.id)}
-                    disabled={saving}
-                  >
-                    <IconUpload width={18} height={18} />
-                    {saving ? 'Saving…' : `Update "${activeSave.saveName}" (${readings.length} readings)`}
-                  </button>
-                ) : null}
-
-                <form
-                  className="cloud-new-row"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void handleQuickSave();
-                  }}
-                >
-                  <input
-                    value={newName}
-                    onChange={(e) => setNewName(e.target.value)}
-                    placeholder="New snapshot name"
-                    maxLength={100}
-                    aria-label="New snapshot name"
-                  />
-                  <button type="submit" className={activeSave ? 'btn btn-sm' : 'btn btn-primary btn-sm'} disabled={saving}>
-                    <IconUpload width={15} height={15} />
-                    {saving ? 'Saving…' : 'Save new'}
-                  </button>
-                </form>
+            <div className={`sync-state sync-${cloud.status}`} role="status">
+              <span className="sync-led" aria-hidden="true" />
+              <div>
+                <strong>{STATUS_TEXT[cloud.status] ?? ''}</strong>
+                <span className="muted">
+                  {cloud.activeSaveId
+                    ? `Linked to "${cloud.activeSaveName ?? 'cloud save'}"${cloud.lastSyncedTime ? ` · last synced ${cloud.lastSyncedTime}` : ''}`
+                    : 'Pick a save below, or back up this device.'}
+                </span>
+                {cloud.statusMessage && cloud.status !== 'synced' && <span className="muted">{cloud.statusMessage}</span>}
               </div>
+              {cloud.activeSaveId && hasLocal && (
+                <button className="btn btn-sm" onClick={() => run(cloud.syncNow, "Couldn't sync.")} disabled={busy || cloud.status === 'syncing'}>
+                  Sync now
+                </button>
+              )}
+            </div>
+
+            {hasLocal && !cloud.activeSaveId && (
+              <form
+                className="cloud-new-row"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void run(() => cloud.saveAsNew(newName), "Couldn't save to the cloud.");
+                }}
+              >
+                <input value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="Name this save" maxLength={100} aria-label="Cloud save name" />
+                <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>
+                  <IconUpload width={15} height={15} />
+                  Back up ({readings.length})
+                </button>
+              </form>
             )}
 
             <div className="cloud-list-head">
-              <span className="label">Your saved cloud snapshots</span>
-              <button className="btn btn-ghost btn-sm" onClick={() => refreshSaves(user.uid)} disabled={loading}>
+              <span className="label">Your cloud saves</span>
+              <button className="btn btn-ghost btn-sm" onClick={() => refresh(user.uid)} disabled={loading}>
                 {loading ? 'Loading…' : 'Refresh'}
               </button>
             </div>
 
             {loading && saves.length === 0 ? (
-              <p className="fine">Checking your Firestore saves…</p>
+              <p className="fine">Looking for your saves…</p>
             ) : saves.length === 0 ? (
-              <p className="fine">No cloud saves found for this account yet. Save your current lease above to back it up.</p>
+              <p className="fine">No cloud saves for this account yet.</p>
             ) : (
               <ul className="cloud-list">
                 {saves.map((s) => {
-                  const isActive = s.id === activeSaveId;
+                  const isActive = s.id === cloud.activeSaveId;
+                  const name = s.saveName || s.carMakeModel;
                   return (
                     <li key={s.id} className={isActive ? 'cloud-item active' : 'cloud-item'}>
                       <div className="cloud-item-main">
                         <div className="cloud-item-title">
-                          <strong>{s.saveName || s.carMakeModel}</strong>
+                          <strong>{name}</strong>
                           {isActive && (
                             <span className="cloud-badge">
-                              <IconCheck width={12} height={12} /> Synced
+                              <IconCheck width={12} height={12} /> This device
                             </span>
                           )}
                         </div>
                         <div className="muted">
                           {s.carMakeModel} · {s.logCount} readings · started {fmtDate(s.startDate)}
                         </div>
-                        <div className="cloud-item-time">{formatCloudTimestamp(s.updatedAt)}</div>
+                        <div className="cloud-item-time">Updated {formatCloudTimestamp(s.updatedAt)}</div>
                       </div>
 
-                      <div className="cloud-item-actions">
-                        {confirmDeleteId === s.id ? (
-                          <>
-                            <button className="btn btn-danger btn-sm" onClick={() => handleDelete(s.id)}>Delete</button>
-                            <button className="btn btn-ghost btn-sm" onClick={() => setConfirmDeleteId(null)}>Cancel</button>
-                          </>
-                        ) : (
-                          <>
-                            <button className="btn btn-primary btn-sm" onClick={() => handleLoad(s)}>
-                              <IconDownload width={15} height={15} />
-                              Load
-                            </button>
-                            <button
-                              className="icon-btn"
-                              onClick={() => setConfirmDeleteId(s.id)}
-                              aria-label={`Delete ${s.saveName}`}
-                            >
-                              <IconTrash width={18} height={18} />
-                            </button>
-                          </>
-                        )}
-                      </div>
+                      {!isActive && (
+                        <div className="cloud-item-actions">
+                          {confirm?.id === s.id && confirm.kind === 'delete' ? (
+                            <>
+                              <button
+                                className="btn btn-danger btn-sm"
+                                onClick={() =>
+                                  run(async () => {
+                                    await deleteCloudSave(user.uid, s.id);
+                                    setConfirm(null);
+                                    await refresh(user.uid);
+                                  }, "Couldn't delete that save.")
+                                }
+                              >
+                                Delete
+                              </button>
+                              <button className="btn btn-ghost btn-sm" onClick={() => setConfirm(null)}>Cancel</button>
+                            </>
+                          ) : confirm?.id === s.id && confirm.kind === 'load' ? (
+                            <>
+                              <button className="btn btn-primary btn-sm" onClick={() => run(() => { cloud.mergeInto(s); onClose(); }, "Couldn't link that save.")}>
+                                Combine
+                              </button>
+                              <button className="btn btn-sm" onClick={() => run(() => { cloud.loadSave(s); onClose(); }, "Couldn't load that save.")}>
+                                Replace
+                              </button>
+                              <button className="btn btn-ghost btn-sm" onClick={() => setConfirm(null)}>Cancel</button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                className="btn btn-primary btn-sm"
+                                onClick={() =>
+                                  hasLocal
+                                    ? setConfirm({ id: s.id, kind: 'load' })
+                                    : run(() => { cloud.loadSave(s); onClose(); }, "Couldn't load that save.")
+                                }
+                              >
+                                <IconDownload width={15} height={15} />
+                                {hasLocal ? 'Use…' : 'Load'}
+                              </button>
+                              <button className="icon-btn" onClick={() => setConfirm({ id: s.id, kind: 'delete' })} aria-label={`Delete ${name}`}>
+                                <IconTrash width={18} height={18} />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
                     </li>
                   );
                 })}
               </ul>
+            )}
+            {saves.length > 0 && hasLocal && (
+              <p className="fine">
+                <strong>Combine</strong> keeps every reading from this device and the cloud. <strong>Replace</strong> swaps this device's data for the cloud copy.
+              </p>
+            )}
+            {cloud.activeSaveId && (
+              <button className="btn btn-ghost btn-sm" style={{ alignSelf: 'flex-start' }} onClick={cloud.unlink}>
+                Stop syncing this device
+              </button>
             )}
           </div>
         )}

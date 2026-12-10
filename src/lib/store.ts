@@ -52,6 +52,12 @@ export function saveAppearance(appearance: VehicleAppearance) {
   }
 }
 
+function numOr(v: unknown, fallback: number): number {
+  if (v === null || v === undefined || v === '') return fallback;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
 /** Converts previous-build (v1) settings & logs into v2 AppData. */
 export function legacyV1ToAppData(
   settingsInput: Record<string, unknown> | null | undefined,
@@ -73,20 +79,22 @@ export function legacyV1ToAppData(
               : savedApp?.color ?? '#b5121b',
           startDate: settingsInput.startDate,
           termMonths: Number(settingsInput.termMonths) || 36,
-          startOdometer: Number(settingsInput.startingOdometer ?? settingsInput.startOdometer) || 0,
+          startOdometer: numOr(settingsInput.startingOdometer ?? settingsInput.startOdometer, 0),
           annualMiles: Number(settingsInput.allowedMilesPerYear ?? settingsInput.annualMiles) || 10000,
-          overageRate: Number(settingsInput.overageCostPerMile ?? settingsInput.overageRate) || 0.2,
+          // A $0 overage rate is valid (some leases have none), so only default when missing.
+          overageRate: numOr(settingsInput.overageCostPerMile ?? settingsInput.overageRate, 0.2),
         }
       : null;
 
   const readings: Reading[] = Array.isArray(logsInput)
     ? (logsInput as Record<string, unknown>[])
-        .filter((r) => r && typeof r.date === 'string' && Number.isFinite(Number(r.odometer)))
+        .filter((r) => r && typeof r.date === 'string' && /^\d{4}-\d{2}-\d{2}/.test(r.date) && r.odometer !== '' && r.odometer !== null && Number.isFinite(Number(r.odometer)))
         .map((r) => {
           const noteVal = typeof r.note === 'string' ? r.note : typeof r.notes === 'string' ? r.notes : '';
           return {
-            id: typeof r.id === 'string' && r.id ? r.id : newId(),
-            date: r.date as string,
+            // Stable fallback id so the same old entry gets the same id every time it's read.
+            id: typeof r.id === 'string' && r.id ? r.id : `legacy-${String(r.date).slice(0, 10)}-${Number(r.odometer)}`,
+            date: (r.date as string).slice(0, 10),
             odometer: Number(r.odometer),
             note: noteVal.trim() ? noteVal.trim() : undefined,
           };
@@ -165,12 +173,12 @@ export function normalize(input: unknown): AppData {
 
   const rawReadings = Array.isArray(obj.readings) ? obj.readings : Array.isArray(obj.logs) ? obj.logs : [];
   const readings = (rawReadings as Record<string, unknown>[])
-    .filter((r) => r && typeof r.date === 'string' && Number.isFinite(Number(r.odometer)))
+    .filter((r) => r && typeof r.date === 'string' && /^\d{4}-\d{2}-\d{2}/.test(r.date) && r.odometer !== '' && r.odometer !== null && Number.isFinite(Number(r.odometer)))
     .map((r) => {
       const noteVal = typeof r.note === 'string' ? r.note : typeof r.notes === 'string' ? r.notes : '';
       return {
         id: typeof r.id === 'string' && r.id ? r.id : newId(),
-        date: r.date as string,
+        date: (r.date as string).slice(0, 10),
         odometer: Number(r.odometer),
         note: noteVal ? noteVal : undefined,
       };

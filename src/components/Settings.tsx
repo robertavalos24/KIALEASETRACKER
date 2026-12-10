@@ -1,39 +1,26 @@
 import { useRef, useState } from 'react';
-import type { User } from 'firebase/auth';
-import { jsPDF } from 'jspdf';
-import { computeStats, fmtDate, fmtInt, fmtMoney, fmtOne, todayISO, type Lease } from '../lib/lease';
+import { type Lease } from '../lib/lease';
 import { downloadBackup, normalize, readingsToCsv, type AppData } from '../lib/store';
+import type { CloudSync } from '../lib/useCloudSync';
 import { LeaseForm } from './LeaseForm';
-import { IconCloud, IconUpload } from './Icons';
+import { GoogleG, IconCloud } from './Icons';
 
 interface Props {
   data: AppData;
-  user: User | null;
-  lastSyncedTime: string | null;
-  activeSaveId: string | null;
+  cloud: CloudSync;
   onSaveLease: (l: Lease) => void;
   onPreview: (l: Lease | null) => void;
   onReplace: (d: AppData) => void;
   onReset: () => void;
   onOpenCloudSync: () => void;
-  onQuickCloudSave: () => void;
 }
 
-export function Settings({
-  data,
-  user,
-  lastSyncedTime,
-  activeSaveId,
-  onSaveLease,
-  onPreview,
-  onReplace,
-  onReset,
-  onOpenCloudSync,
-  onQuickCloudSave,
-}: Props) {
+export function Settings({ data, cloud, onSaveLease, onPreview, onReplace, onReset, onOpenCloudSync }: Props) {
   const file = useRef<HTMLInputElement>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const { user } = cloud;
 
   const importFile = async (f: File) => {
     try {
@@ -56,78 +43,37 @@ export function Settings({
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const exportPdf = () => {
+  const exportPdf = async () => {
     if (!data.lease) return;
-    const today = todayISO();
-    const s = computeStats(data.lease, data.readings, today);
-    const doc = new jsPDF({ unit: 'pt', format: 'letter' });
-    let y = 50;
-
-    doc.setFontSize(18);
-    doc.text('Lease Mileage Report', 44, y);
-    y += 20;
-    doc.setFontSize(10);
-    doc.setTextColor(100);
-    doc.text(`${data.lease.vehicleName}  ·  Generated ${fmtDate(today)}`, 44, y);
-    y += 28;
-
-    doc.setTextColor(20);
-    doc.setFontSize(12);
-    doc.text('Lease Summary', 44, y);
-    y += 18;
-    doc.setFontSize(10);
-    const summaryLines = [
-      `Term: ${data.lease.termMonths} months (${fmtDate(data.lease.startDate)} to ${fmtDate(s.endDate)})`,
-      `Total Allowance: ${fmtInt(s.totalAllowance)} mi (${fmtInt(data.lease.annualMiles)} mi/yr)`,
-      `Current Odometer: ${fmtInt(s.currentOdometer)} mi (${fmtInt(s.milesDriven)} mi driven)`,
-      `Remaining Allowance: ${fmtInt(Math.max(0, s.milesRemaining))} mi (${fmtOne(s.budgetPerDay)} mi/day budget)`,
-      `Projected End Miles: ${fmtInt(s.projectedTotal)} mi · Projected Overage Cost: ${fmtMoney(s.projectedOverCost)}`,
-    ];
-    for (const line of summaryLines) {
-      doc.text(line, 44, y);
-      y += 16;
+    setPdfBusy(true);
+    try {
+      const { buildReportPdf } = await import('../lib/report'); // jsPDF loads only when needed
+      buildReportPdf(data);
+    } catch {
+      setMsg("Couldn't create the PDF. Please try again.");
+    } finally {
+      setPdfBusy(false);
     }
-
-    y += 14;
-    doc.setFontSize(12);
-    doc.text(`Odometer Readings (${data.readings.length})`, 44, y);
-    y += 18;
-    doc.setFontSize(10);
-    for (const r of [...data.readings].reverse()) {
-      if (y > 730) {
-        doc.addPage();
-        y = 50;
-      }
-      const notePart = r.note ? `  —  ${r.note}` : '';
-      doc.text(`${r.date}    ${fmtInt(r.odometer)} mi${notePart}`, 44, y);
-      y += 15;
-    }
-
-    doc.save(`lease-mileage-report-${today}.pdf`);
   };
 
   return (
     <div className="stack">
       <section className="card">
         <div className="card-head">
-          <h2>Cloud Sync</h2>
-          <span className="muted">{user ? 'Connected' : 'Local only'}</span>
+          <h2>Cloud sync</h2>
+          <span className="muted">{user ? (cloud.activeSaveId ? 'On' : 'Not linked') : 'Off'}</span>
         </div>
         <p className="fine" style={{ marginTop: 0 }}>
           {user
-            ? `Signed in as ${user.email}.${lastSyncedTime ? ` Last synced ${lastSyncedTime}.` : ''}${activeSaveId ? ' Auto-sync is active for your linked snapshot.' : ''}`
-            : 'Sign in with Google to load your saved lease from Firestore or back up your readings across devices.'}
+            ? cloud.activeSaveId
+              ? `Signed in as ${user.email}. Every change syncs automatically${cloud.lastSyncedTime ? ` (last ${cloud.lastSyncedTime})` : ''}.`
+              : `Signed in as ${user.email}. Link this device to a cloud save to keep it backed up.`
+            : 'Sign in with Google to back up your lease and keep it in sync across your devices.'}
         </p>
         <div className="btn-row">
-          {user && data.lease && (
-            <button className="btn btn-primary" onClick={onQuickCloudSave}>
-              <IconUpload width={16} height={16} />
-              Quick Save
-            </button>
-          )}
-          <button className={user ? 'btn' : 'btn btn-primary'} onClick={onOpenCloudSync}>
-            <IconCloud width={16} height={16} />
-            {user ? 'Manage cloud saves' : 'Sign in & restore'}
+          <button className={user ? 'btn' : 'btn btn-primary'} onClick={user ? onOpenCloudSync : () => { void cloud.signIn().catch(() => {}); }}>
+            {user ? <IconCloud width={16} height={16} /> : <GoogleG />}
+            {user ? 'Manage cloud saves' : 'Sign in with Google'}
           </button>
         </div>
       </section>
@@ -154,7 +100,7 @@ export function Settings({
           <button className="btn" onClick={() => downloadBackup(data)}>Download backup</button>
           <button className="btn" onClick={() => file.current?.click()}>Restore backup</button>
           <button className="btn" onClick={exportCsv} disabled={!data.readings.length}>Export CSV</button>
-          <button className="btn" onClick={exportPdf} disabled={!data.lease}>Export PDF</button>
+          <button className="btn" onClick={exportPdf} disabled={!data.lease || pdfBusy}>{pdfBusy ? 'Creating PDF…' : 'PDF report'}</button>
         </div>
         <input
           ref={file}

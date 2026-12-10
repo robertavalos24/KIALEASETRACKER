@@ -321,3 +321,24 @@ line.proj { stroke: var(--accent); stroke-width: 2; stroke-dasharray: 5 5; opaci
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* ---------- sync status ---------- */
+.cloud-btn.warn { border-color: rgba(251, 179, 21, 0.45); color: var(--warning); }
+.cloud-btn.busy { border-color: rgba(51, 140, 237, 0.5); }
+.cloud-btn.busy span:first-of-type { animation: pulse 1.2s ease-in-out infinite; }
+.cloud-avatar { width: 18px; height: 18px; border-radius: 50%; object-fit: cover; flex: none; }
+.cloud-avatar.lg { width: 40px; height: 40px; }
+.cloud-account { align-items: center; }
+.sync-state {
+  display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 14px;
+  background: rgba(255, 255, 255, 0.04); border: 1px solid var(--line);
+}
+.sync-state > div { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; font-size: 0.88rem; }
+.sync-led { width: 10px; height: 10px; border-radius: 50%; flex: none; background: var(--text-3); }
+.sync-synced .sync-led { background: var(--good-text); box-shadow: 0 0 10px var(--good); }
+.sync-pending .sync-led, .sync-syncing .sync-led { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+.sync-unlinked .sync-led, .sync-offline .sync-led, .sync-error .sync-led { background: var(--warning); }
+.cloud-suggest h2 { margin-bottom: 4px; }
+.cloud-item-actions { flex-wrap: wrap; justify-content: flex-end; }
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+.cloud-account-info { flex: 1; }
