@@ -1,11 +1,24 @@
+// Firebase runtime (auth + Firestore). Only ever imported dynamically through
+// ./cloud.ts so the Firebase SDK isn't part of the app's first download.
+
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  browserLocalPersistence,
+  getAuth,
+  getRedirectResult,
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  setPersistence,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import {
   addDoc,
   collection,
   deleteDoc,
   doc,
-  getDocFromServer,
   getDocs,
   getFirestore,
   limit,
@@ -13,157 +26,75 @@ import {
   query,
   serverTimestamp,
   setDoc,
-  type Timestamp,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import type { Lease, Reading } from './lease';
-import { legacyV1ToAppData, type AppData } from './store';
+import { CloudError, normalizeCloudDoc, timestampMs, type CloudSaveLog, type CloudSaveRecord } from './cloudModel';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
+const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const auth = getAuth(app);
+setPersistence(auth, browserLocalPersistence).catch(() => {});
+
 const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-export enum OperationType {
-  CREATE = 'create',
-  UPDATE = 'update',
-  DELETE = 'delete',
-  LIST = 'list',
-  GET = 'get',
-  WRITE = 'write',
+/** Finishes a redirect sign-in (used where popups are blocked, e.g. home-screen apps on iPhone). */
+const redirectDone = getRedirectResult(auth)
+  .then((res) => (res?.user ? writeProfile(res.user) : undefined))
+  .catch((e) => console.warn('Redirect sign-in failed', e));
+
+function fail(error: unknown, action: string): never {
+  const code = (error as { code?: string })?.code ?? '';
+  console.error(`Cloud ${action} failed`, code || error);
+  throw new CloudError(code, action);
 }
 
-export interface FirestoreErrorInfo {
-  error: string;
-  operationType: OperationType;
-  path: string | null;
-  authInfo: {
-    userId?: string | null;
-    email?: string | null;
-    emailVerified?: boolean | null;
-    isAnonymous?: boolean | null;
-    tenantId?: string | null;
-    providerInfo?: {
-      providerId?: string | null;
-      email?: string | null;
-    }[];
+async function writeProfile(user: User) {
+  const profile: Record<string, unknown> = {
+    ownerId: user.uid.slice(0, 128),
+    email: (user.email || 'unknown@user').slice(0, 256),
+    updatedAt: serverTimestamp(),
   };
-}
-
-export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
-          providerId: provider.providerId,
-          email: provider.email,
-        })) || [],
-    },
-    operationType,
-    path,
-  };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
-}
-
-async function testConnection() {
+  if (user.displayName) profile.displayName = user.displayName.slice(0, 128);
+  if (user.photoURL) profile.photoURL = user.photoURL.slice(0, 1024);
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
+    await setDoc(doc(db, 'users', user.uid), profile, { merge: true });
+  } catch (e) {
+    // A profile write failing must never block sign-in or loading saves.
+    console.warn('Could not update profile', e);
   }
 }
-testConnection();
 
-export interface CloudSaveLog {
-  id: string;
-  date: string;
-  odometer: number;
-  notes?: string;
-}
-
-export interface CloudSaveRecord {
-  id: string;
-  ownerId: string;
-  saveName: string;
-  carMakeModel: string;
-  startDate: string;
-  termMonths: number;
-  allowedMilesPerYear: number;
-  startingOdometer: number;
-  overageCostPerMile: number;
-  logCount: number;
-  logs: CloudSaveLog[];
-  color?: string;
-  bodyStyle?: 'suv' | 'sedan';
-  createdAt?: Timestamp | string | null;
-  updatedAt?: Timestamp | string | null;
-}
-
-function clamp(n: number, min: number, max: number): number {
-  if (!Number.isFinite(n)) return min;
-  return Math.min(Math.max(n, min), max);
-}
-
-function sanitizeDateISO(iso: string): string {
-  if (/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(iso)) return iso;
-  return new Date().toISOString().slice(0, 10);
-}
-
-function timestampMs(ts?: Timestamp | string | null): number {
-  if (!ts) return 0;
-  if (typeof ts === 'string') {
-    const parsed = Date.parse(ts);
-    return Number.isFinite(parsed) ? parsed : 0;
-  }
-  if (typeof (ts as Timestamp).toMillis === 'function') {
-    return (ts as Timestamp).toMillis();
-  }
-  return 0;
-}
-
-export function formatCloudTimestamp(ts?: Timestamp | string | null): string {
-  const ms = timestampMs(ts);
-  if (!ms) return 'Recently saved';
-  return new Date(ms).toLocaleString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
+export function watchAuth(cb: (user: User | null) => void): () => void {
+  let unsub = () => {};
+  let cancelled = false;
+  redirectDone.finally(() => {
+    if (!cancelled) unsub = onAuthStateChanged(auth, cb);
   });
+  return () => {
+    cancelled = true;
+    unsub();
+  };
 }
 
-export async function signInWithGoogle(): Promise<User> {
-  const result = await signInWithPopup(auth, googleProvider);
-  const user = result.user;
-
-  const profilePath = `users/${user.uid}`;
+/** Resolves with the user, or with null when the page is navigating away for a redirect sign-in. */
+export async function signInWithGoogle(): Promise<User | null> {
   try {
-    const profilePayload: Record<string, unknown> = {
-      ownerId: user.uid.slice(0, 128),
-      email: (user.email || 'unknown@user').slice(0, 256),
-      updatedAt: serverTimestamp(),
-    };
-    if (user.displayName) {
-      profilePayload.displayName = user.displayName.slice(0, 128);
+    const { user } = await signInWithPopup(auth, googleProvider);
+    void writeProfile(user);
+    return user;
+  } catch (e) {
+    const code = (e as { code?: string })?.code ?? '';
+    if (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment' || code === 'auth/web-storage-unsupported') {
+      await signInWithRedirect(auth, googleProvider);
+      return null;
     }
-    if (user.photoURL) {
-      profilePayload.photoURL = user.photoURL.slice(0, 1024);
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      throw new CloudError(code, 'sign-in');
     }
-    await setDoc(doc(db, 'users', user.uid), profilePayload, { merge: true });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, profilePath);
+    fail(e, 'sign-in');
   }
-
-  return user;
 }
 
 export async function signOutUser(): Promise<void> {
@@ -171,138 +102,76 @@ export async function signOutUser(): Promise<void> {
 }
 
 export async function listCloudSaves(uid: string): Promise<CloudSaveRecord[]> {
-  const colPath = `users/${uid}/cloud_saves`;
   try {
-    const q = query(collection(db, 'users', uid, 'cloud_saves'), limit(50));
-    const snap = await getDocs(q);
-    const items: CloudSaveRecord[] = snap.docs.map((d) => {
-      const data = d.data() as Omit<CloudSaveRecord, 'id'>;
-      return {
-        id: d.id,
-        ...data,
-        logs: Array.isArray(data.logs) ? data.logs : [],
-        logCount: typeof data.logCount === 'number' ? data.logCount : Array.isArray(data.logs) ? data.logs.length : 0,
-      };
-    });
+    const snap = await getDocs(query(collection(db, 'users', uid, 'cloud_saves'), limit(50)));
+    const items = snap.docs.map((d) => normalizeCloudDoc(d.id, d.data()));
     items.sort((a, b) => timestampMs(b.updatedAt) - timestampMs(a.updatedAt));
     return items;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, colPath);
+  } catch (e) {
+    fail(e, 'list');
   }
 }
 
 export async function saveToCloud(
-  user: User,
+  uid: string,
   lease: Lease,
   readings: Reading[],
   saveName: string,
   existingSaveId?: string,
 ): Promise<string> {
-  const cleanSaveName = (saveName.trim() || lease.vehicleName.trim() || 'Active Lease').slice(0, 100);
-  const cleanVehicle = (lease.vehicleName.trim() || 'My Kia').slice(0, 100);
-  const cleanLogs: CloudSaveLog[] = readings.slice(0, 2000).map((r) => {
-    const entry: CloudSaveLog = {
-      id: r.id,
-      date: sanitizeDateISO(r.date),
-      odometer: Number(r.odometer),
-    };
-    if (r.note && r.note.trim()) {
-      entry.notes = r.note.trim().slice(0, 250);
-    }
+  const logs: CloudSaveLog[] = readings.slice(-2000).map((r) => {
+    const entry: CloudSaveLog = { id: r.id, date: r.date, odometer: Number(r.odometer) };
+    if (r.note && r.note.trim()) entry.notes = r.note.trim().slice(0, 250);
     return entry;
   });
-
+  const clamp = (n: number, lo: number, hi: number) => (Number.isFinite(n) ? Math.min(Math.max(n, lo), hi) : lo);
   const payload = {
-    ownerId: user.uid.slice(0, 128),
-    saveName: cleanSaveName,
-    carMakeModel: cleanVehicle,
-    startDate: sanitizeDateISO(lease.startDate),
+    ownerId: uid.slice(0, 128),
+    saveName: (saveName.trim() || lease.vehicleName.trim() || 'Active Lease').slice(0, 100),
+    carMakeModel: (lease.vehicleName.trim() || 'My Kia').slice(0, 100),
+    startDate: lease.startDate,
     termMonths: clamp(Math.round(lease.termMonths), 1, 120),
-    allowedMilesPerYear: clamp(lease.annualMiles, 0, 1000000),
-    startingOdometer: clamp(lease.startOdometer, 0, 1000000),
+    allowedMilesPerYear: clamp(lease.annualMiles, 0, 1_000_000),
+    startingOdometer: clamp(lease.startOdometer, 0, 1_000_000),
     overageCostPerMile: clamp(lease.overageRate, 0, 100),
-    logCount: cleanLogs.length,
-    logs: cleanLogs,
+    logCount: logs.length,
+    logs,
     color: lease.color,
     bodyStyle: lease.bodyStyle,
     updatedAt: serverTimestamp(),
   };
-
-  if (existingSaveId) {
-    const docPath = `users/${user.uid}/cloud_saves/${existingSaveId}`;
-    try {
-      await setDoc(doc(db, 'users', user.uid, 'cloud_saves', existingSaveId), payload, { merge: true });
+  try {
+    if (existingSaveId) {
+      await setDoc(doc(db, 'users', uid, 'cloud_saves', existingSaveId), payload, { merge: true });
       return existingSaveId;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, docPath);
     }
-  } else {
-    const colPath = `users/${user.uid}/cloud_saves`;
-    try {
-      const ref = await addDoc(collection(db, 'users', user.uid, 'cloud_saves'), {
-        ...payload,
-        createdAt: serverTimestamp(),
-      });
-      return ref.id;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, colPath);
-    }
+    const ref = await addDoc(collection(db, 'users', uid, 'cloud_saves'), { ...payload, createdAt: serverTimestamp() });
+    return ref.id;
+  } catch (e) {
+    fail(e, 'save');
   }
 }
 
 export async function deleteCloudSave(uid: string, saveId: string): Promise<void> {
-  const docPath = `users/${uid}/cloud_saves/${saveId}`;
   try {
     await deleteDoc(doc(db, 'users', uid, 'cloud_saves', saveId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, docPath);
+  } catch (e) {
+    fail(e, 'delete');
   }
 }
 
 export function subscribeToCloudSave(
   uid: string,
   saveId: string,
-  onData: (save: CloudSaveRecord) => void,
-  onError?: (err: Error) => void,
+  onData: (save: CloudSaveRecord | null) => void,
+  onError?: (err: CloudError) => void,
 ): () => void {
-  const docPath = `users/${uid}/cloud_saves/${saveId}`;
-  const ref = doc(db, 'users', uid, 'cloud_saves', saveId);
   return onSnapshot(
-    ref,
-    (snap) => {
-      if (!snap.exists()) return;
-      const data = snap.data() as Omit<CloudSaveRecord, 'id'>;
-      onData({
-        id: snap.id,
-        ...data,
-        logs: Array.isArray(data.logs) ? data.logs : [],
-        logCount: typeof data.logCount === 'number' ? data.logCount : Array.isArray(data.logs) ? data.logs.length : 0,
-      });
-    },
+    doc(db, 'users', uid, 'cloud_saves', saveId),
+    (snap) => onData(snap.exists() ? normalizeCloudDoc(snap.id, snap.data()) : null),
     (error) => {
-      try {
-        handleFirestoreError(error, OperationType.GET, docPath);
-      } catch (wrapped) {
-        onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
-      }
+      console.error('Cloud sync listener failed', error.code);
+      onError?.(new CloudError(error.code, 'sync'));
     },
-  );
-}
-
-/** Converts a Firestore LeaseCloudSave document (v1 or v2) into AppData for the 3D tracker. */
-export function cloudSaveToAppData(save: CloudSaveRecord, currentLease?: Lease | null): AppData {
-  return legacyV1ToAppData(
-    {
-      carMakeModel: save.carMakeModel,
-      startDate: save.startDate,
-      termMonths: save.termMonths,
-      allowedMilesPerYear: save.allowedMilesPerYear,
-      startingOdometer: save.startingOdometer,
-      overageCostPerMile: save.overageCostPerMile,
-      color: save.color ?? currentLease?.color,
-      bodyStyle: save.bodyStyle ?? currentLease?.bodyStyle,
-    },
-    save.logs,
-    currentLease ? { color: currentLease.color, bodyStyle: currentLease.bodyStyle } : null,
   );
 }
