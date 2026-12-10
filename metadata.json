@@ -1,0 +1,6 @@
+{
+  "name": "Lease Mileage Tracker",
+  "description": "An interactive, smart lease mileage tracking application that auto-adjusts daily allowance based on actual driving behavior and projects future mileage to prevent overage fees.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
